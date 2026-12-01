@@ -1,0 +1,5 @@
+#!/bin/bash
+set -e
+echo "Örnek uygulama kurulumu başlatıldı..."
+sleep 1
+echo "Kurulum başarıyla tamamlandı."

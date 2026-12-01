@@ -1,0 +1,11 @@
+{
+  "apps": [
+    {
+      "id": "ornek-uygulama",
+      "name": "Örnek Uygulama",
+      "category": "Araçlar",
+      "version": "1.0.0",
+      "summary": "RaspiApps mağaza altyapısı doğrulama uygulaması."
+    }
+  ]
+}

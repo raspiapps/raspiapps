@@ -1,0 +1,5 @@
+#!/bin/bash
+set -e
+echo "Örnek uygulama kaldırılıyor..."
+sleep 1
+echo "Kaldırma işlemi tamamlandı."
