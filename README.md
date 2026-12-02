@@ -11,10 +11,11 @@
 ## Temel Özellikler
 
 * **Tam Erişilebilirlik (Orca Uyumlu):** GTK3 ve ATK erişilebilirlik standartlarına uygun arayüz bileşenleri sayesinde klavye kısayolları ve ekran okuyucu ile eksiksiz kullanım sağlar.
-* **Katalog Senkronizasyonu:** Uygulama listesini doğrudan `github.com/raspiapps/raspiapps` deposundan çeker; açılışta ve **Şimdi Yenile** düğmesine basıldığında kataloğu güncelleyerek yeni eklenen yazılımları listeler.
-* **Hızlı Uygulama Arama:** `Ctrl + F` kısayolu ile doğrudan odaklanabilen arama kutusu sayesinde uygulamaları ada, kategoriye veya açıklamaya göre anlık filtreler.
-* **Tek Tıkla Kurulum ve Kaldırma:** Seçilen uygulamanın bağımlılıklarıyla birlikte sistem üzerinde kurulumunu ve kaldırılmasını gerçekleştirir.
-* **Canlı İşlem Günlüğü:** Kurulum ve kaldırma süreçlerindeki tüm terminal çıktılarını erişilebilir işlem günlüğü alanında anlık olarak gösterir.
+* **Dinamik Katalog Senkronizasyonu:** Ekstra bir yapılandırma dosyasına ihtiyaç duymadan uygulama listesini doğrudan `github.com/raspiapps/raspiapps` deposundaki `apps/` dizininden çeker; açılışta, **Şimdi Yenile** düğmesine basıldığında ve her 10 dakikada bir kataloğu otomatik yeniler.
+* **Otomatik Güncelleme Algılama:** Kurulu uygulamaların kurulum betiklerini uzak depo ile karşılaştırarak yeni sürüm yayınlandığında **Güncelleme Mevcut** uyarısı verir ve tek tıkla güncelleme imkânı sunar.
+* **Hızlı Uygulama Arama:** `Ctrl + F` kısayolu ile doğrudan odaklanabilen arama kutusu sayesinde uygulamaları ada veya açıklamaya göre anlık filtreler.
+* **Tek Tıkla Kurulum ve Kaldırma:** Seçilen uygulamanın bağımlılıklarıyla birlikte sistem üzerinde kurulumunu, güncellenmesini ve kaldırılmasını gerçekleştirir.
+* **Canlı İşlem Günlüğü:** Kurulum, güncelleme ve kaldırma süreçlerindeki tüm terminal çıktılarını erişilebilir işlem günlüğü alanında anlık olarak gösterir.
 
 ---
 
@@ -24,6 +25,7 @@
 * `python3`
 * `python3-gi`
 * `gir1.2-gtk-3.0`
+* `wget`
 
 ---
 
@@ -53,7 +55,7 @@ Terminali açın ve doğrudan GitHub Releases bağlantısını kullanarak paketi
 ### Yöntem 3: Kaynak Koddan Çalıştırma
 
     sudo apt update
-    sudo apt install -y git python3 python3-gi gir1.2-gtk-3.0
+    sudo apt install -y git python3 python3-gi gir1.2-gtk-3.0 wget
     git clone https://github.com/raspiapps/raspiapps.git
     cd raspiapps
     python3 raspiapps.py

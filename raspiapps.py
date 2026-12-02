@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import threading
+import urllib.parse
 import urllib.request
 import gi
 
@@ -12,14 +14,19 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Atk", "1.0")
 from gi.repository import Atk, Gdk, GLib, Gtk
 
-REPO_RAW_BASE = "https://raw.githubusercontent.com/raspiapps/raspiapps/main"
-CATALOG_URL = f"{REPO_RAW_BASE}/apps.json"
+REPO_OWNER = "raspiapps"
+REPO_NAME = "raspiapps"
+REPO_BRANCH = "main"
+GITHUB_API_APPS_URL = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/contents/apps?ref={REPO_BRANCH}"
+REPO_RAW_BASE = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{REPO_BRANCH}"
+
 STATE_DIR = os.path.expanduser("~/.local/share/raspiapps")
 INSTALLED_FILE = os.path.join(STATE_DIR, "installed.json")
 LOCAL_WEBSITE_PATHS = [
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "website"),
     "/usr/share/raspiapps/website"
 ]
+AUTO_REFRESH_SECONDS = 600
 
 
 class RaspiAppsWindow(Gtk.Window):
@@ -30,13 +37,15 @@ class RaspiAppsWindow(Gtk.Window):
 
         os.makedirs(STATE_DIR, exist_ok=True)
         self.apps_data = []
+        self.descriptions_cache = {}
+        self.updates_available = set()
         self.selected_app_id = None
         self.is_busy = False
-        self.last_catalog_raw = ""
 
         self._setup_shortcuts()
         self._build_ui()
-        self._fetch_catalog_async()
+        self._fetch_catalog_async(is_auto=False)
+        GLib.timeout_add_seconds(AUTO_REFRESH_SECONDS, self._on_auto_refresh_timer)
 
     def _setup_shortcuts(self):
         accel = Gtk.AccelGroup()
@@ -63,11 +72,11 @@ class RaspiAppsWindow(Gtk.Window):
         main_vbox.pack_start(top_hbox, False, False, 0)
 
         search_label = Gtk.Label(label="Uygulama Ara:")
-        search_label.set_mnemonic_widget(None)
         top_hbox.pack_start(search_label, False, False, 0)
 
         self.search_entry = Gtk.SearchEntry()
-        self.search_entry.set_placeholder_text("Uygulama adı, kategori veya açıklama yazın (Ctrl+F)")
+        self.search_entry.set_placeholder_text("Uygulama adı veya açıklama yazın (Ctrl+F)")
+        search_label.set_mnemonic_widget(self.search_entry)
         self._set_accessible(
             self.search_entry,
             "Uygulama arama kutusu",
@@ -77,8 +86,8 @@ class RaspiAppsWindow(Gtk.Window):
         top_hbox.pack_start(self.search_entry, True, True, 0)
 
         self.refresh_btn = Gtk.Button(label="Şimdi Yenile")
-        self._set_accessible(self.refresh_btn, "Kataloğu şimdi yenile")
-        self.refresh_btn.connect("clicked", lambda _: self._fetch_catalog_async())
+        self._set_accessible(self.refresh_btn, "Mağazayı şimdi yenile")
+        self.refresh_btn.connect("clicked", lambda _: self._fetch_catalog_async(is_auto=False))
         top_hbox.pack_start(self.refresh_btn, False, False, 0)
 
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
@@ -96,7 +105,7 @@ class RaspiAppsWindow(Gtk.Window):
         list_scroll.set_shadow_type(Gtk.ShadowType.IN)
         left_vbox.pack_start(list_scroll, True, True, 0)
 
-        self.app_store = Gtk.ListStore(str, str, str, str)
+        self.app_store = Gtk.ListStore(str, str, str)
         self.app_tree = Gtk.TreeView(model=self.app_store)
         self.app_tree.set_headers_visible(True)
         self._set_accessible(
@@ -109,10 +118,7 @@ class RaspiAppsWindow(Gtk.Window):
         col_name.set_expand(True)
         self.app_tree.append_column(col_name)
 
-        col_cat = Gtk.TreeViewColumn("Kategori", Gtk.CellRendererText(), text=2)
-        self.app_tree.append_column(col_cat)
-
-        col_status = Gtk.TreeViewColumn("Durum", Gtk.CellRendererText(), text=3)
+        col_status = Gtk.TreeViewColumn("Durum", Gtk.CellRendererText(), text=2)
         self.app_tree.append_column(col_status)
 
         selection = self.app_tree.get_selection()
@@ -160,13 +166,19 @@ class RaspiAppsWindow(Gtk.Window):
         self.install_btn = Gtk.Button(label="Uygulamayı Kur")
         self.install_btn.set_sensitive(False)
         self._set_accessible(self.install_btn, "Seçili uygulamayı kur")
-        self.install_btn.connect("clicked", lambda _: self._run_app_script("install"))
+        self.install_btn.connect("clicked", lambda _: self._run_app_script("install.sh"))
         action_hbox.pack_start(self.install_btn, True, True, 0)
+
+        self.update_btn = Gtk.Button(label="Uygulamayı Güncelle")
+        self.update_btn.set_sensitive(False)
+        self._set_accessible(self.update_btn, "Seçili uygulamayı güncelle")
+        self.update_btn.connect("clicked", lambda _: self._run_app_script("install.sh", is_update=True))
+        action_hbox.pack_start(self.update_btn, True, True, 0)
 
         self.uninstall_btn = Gtk.Button(label="Uygulamayı Kaldır")
         self.uninstall_btn.set_sensitive(False)
         self._set_accessible(self.uninstall_btn, "Seçili uygulamayı kaldır")
-        self.uninstall_btn.connect("clicked", lambda _: self._run_app_script("uninstall"))
+        self.uninstall_btn.connect("clicked", lambda _: self._run_app_script("uninstall.sh"))
         action_hbox.pack_start(self.uninstall_btn, True, True, 0)
 
         self.website_btn = Gtk.Button(label="Web Sitesini Aç")
@@ -197,26 +209,42 @@ class RaspiAppsWindow(Gtk.Window):
 
         self.status_bar = Gtk.Statusbar()
         self.status_context = self.status_bar.get_context_id("raspiapps")
+        self.status_bar.get_accessible().set_role(Atk.Role.STATUSBAR)
         self.status_bar.push(self.status_context, "Hazır. GitHub deposu ile senkronize ediliyor...")
         main_vbox.pack_start(self.status_bar, False, False, 0)
 
-    def _get_installed_apps(self):
+    def _on_auto_refresh_timer(self):
+        if not self.is_busy:
+            self._fetch_catalog_async(is_auto=True)
+        return True
+
+    def _get_installed_map(self):
         if not os.path.exists(INSTALLED_FILE):
-            return set()
+            return {}
         try:
             with open(INSTALLED_FILE, "r", encoding="utf-8") as f:
-                return set(json.load(f))
+                data = json.load(f)
+            if isinstance(data, list):
+                return {item: "" for item in data}
+            if isinstance(data, dict):
+                return data
         except Exception:
-            return set()
+            pass
+        return {}
 
-    def _set_app_installed(self, app_id, installed):
-        current = self._get_installed_apps()
+    def _set_app_installed(self, app_id, installed, script_hash=""):
+        current = self._get_installed_map()
         if installed:
-            current.add(app_id)
+            current[app_id] = script_hash
+            self.updates_available.discard(app_id)
         else:
-            current.discard(app_id)
+            current.pop(app_id, None)
+            self.updates_available.discard(app_id)
         with open(INSTALLED_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(list(current)), f, ensure_ascii=False, indent=2)
+            json.dump(current, f, ensure_ascii=False, indent=2)
+
+    def _compute_hash(self, text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def _append_log(self, text):
         buf = self.log_view.get_buffer()
@@ -225,63 +253,106 @@ class RaspiAppsWindow(Gtk.Window):
         mark = buf.create_mark(None, buf.get_end_iter(), False)
         self.log_view.scroll_to_mark(mark, 0.0, True, 0.0, 1.0)
 
-    def _fetch_catalog_async(self):
-        self.status_bar.push(self.status_context, "Katalog güncelleniyor...")
-        threading.Thread(target=self._fetch_catalog_worker, daemon=True).start()
+    def _fetch_catalog_async(self, is_auto=False):
+        self.status_bar.push(self.status_context, "Mağaza GitHub deposundan güncelleniyor...")
+        threading.Thread(target=self._fetch_catalog_worker, args=(is_auto,), daemon=True).start()
 
-    def _fetch_catalog_worker(self):
+    def _fetch_catalog_worker(self, is_auto):
         try:
             req = urllib.request.Request(
-                CATALOG_URL,
-                headers={"Cache-Control": "no-cache", "User-Agent": "RaspiApps/1.0"}
+                GITHUB_API_APPS_URL,
+                headers={
+                    "Accept": "application/vnd.github.v3+json",
+                    "Cache-Control": "no-cache",
+                    "User-Agent": "RaspiApps/1.0"
+                }
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 raw_text = resp.read().decode("utf-8")
-            if raw_text != self.last_catalog_raw:
-                data = json.loads(raw_text)
-                apps = data.get("apps", [])
-                self.last_catalog_raw = raw_text
-                GLib.idle_add(self._update_catalog_ui, apps)
-            else:
-                GLib.idle_add(
-                    self._update_status_only,
-                    f"Katalog güncel. Toplam {len(self.apps_data)} uygulama mevcut."
-                )
+
+            entries = json.loads(raw_text)
+            apps = []
+            if isinstance(entries, list):
+                for item in entries:
+                    if item.get("type") == "dir":
+                        folder_name = item.get("name", "")
+                        if folder_name and not folder_name.startswith("."):
+                            apps.append({
+                                "id": folder_name,
+                                "name": folder_name
+                            })
+
+            apps.sort(key=lambda x: x["name"].lower())
+            self.descriptions_cache.clear()
+
+            installed_map = self._get_installed_map()
+            new_updates = set()
+            valid_ids = {a["id"] for a in apps}
+
+            for app_id, saved_hash in installed_map.items():
+                if app_id not in valid_ids:
+                    continue
+                try:
+                    encoded_id = urllib.parse.quote(app_id)
+                    script_url = f"{REPO_RAW_BASE}/apps/{encoded_id}/install.sh"
+                    s_req = urllib.request.Request(script_url, headers={"Cache-Control": "no-cache"})
+                    with urllib.request.urlopen(s_req, timeout=8) as s_resp:
+                        remote_script = s_resp.read().decode("utf-8")
+                    remote_hash = self._compute_hash(remote_script)
+                    if saved_hash != remote_hash:
+                        new_updates.add(app_id)
+                except Exception:
+                    pass
+
+            GLib.idle_add(self._update_catalog_ui, apps, new_updates, is_auto)
         except Exception as exc:
-            GLib.idle_add(self._append_log, f"Katalog erişim hatası: {exc}")
-            GLib.idle_add(self._update_status_only, "Bağlantı bekleniyor. GitHub deposu kontrol edilemedi.")
+            GLib.idle_add(self._append_log, f"Mağaza güncelleme hatası: {exc}")
+            GLib.idle_add(self._update_status_only, "GitHub deposuna erişilemedi.")
 
     def _update_status_only(self, message):
         self.status_bar.push(self.status_context, message)
 
-    def _update_catalog_ui(self, apps):
+    def _update_catalog_ui(self, apps, new_updates, is_auto):
         self.apps_data = apps
+        self.updates_available = new_updates
         self._populate_list()
-        self.status_bar.push(
-            self.status_context,
-            f"Katalog senkronize edildi. Toplam {len(self.apps_data)} uygulama mevcut."
-        )
+        if self.selected_app_id:
+            self._on_selection_changed(self.app_tree.get_selection())
+
+        if self.updates_available:
+            guncel_listesi = ", ".join(sorted(self.updates_available))
+            bilgi = f"Mağaza güncellendi. Güncelleme mevcut: {guncel_listesi}"
+        else:
+            bilgi = f"Mağaza güncellendi. Toplam {len(self.apps_data)} uygulama mevcut."
+
+        self.status_bar.push(self.status_context, bilgi)
+        self._append_log(bilgi)
 
     def _populate_list(self):
         query = self.search_entry.get_text().strip().lower()
-        installed_set = self._get_installed_apps()
+        installed_map = self._get_installed_map()
         prev_selected = self.selected_app_id
 
         self.app_store.clear()
         select_path = None
 
         for app in self.apps_data:
-            app_id = app.get("id", "")
-            name = app.get("name", app_id)
-            category = app.get("category", "Genel")
-            summary = app.get("summary", "")
-            searchable = f"{name} {category} {summary} {app_id}".lower()
+            app_id = app["id"]
+            name = app["name"]
+            cached_desc = self.descriptions_cache.get(app_id, "")
+            searchable = f"{name} {cached_desc}".lower()
 
             if query and query not in searchable:
                 continue
 
-            status_text = "Kurulu" if app_id in installed_set else "Kurulu Değil"
-            tree_iter = self.app_store.append([app_id, name, category, status_text])
+            if app_id in self.updates_available:
+                status_text = "Güncelleme Mevcut"
+            elif app_id in installed_map:
+                status_text = "Kurulu"
+            else:
+                status_text = "Kurulu Değil"
+
+            tree_iter = self.app_store.append([app_id, name, status_text])
             if app_id == prev_selected:
                 select_path = self.app_store.get_path(tree_iter)
 
@@ -301,39 +372,48 @@ class RaspiAppsWindow(Gtk.Window):
             self.detail_meta.set_text("")
             self.desc_view.get_buffer().set_text("")
             self.install_btn.set_sensitive(False)
+            self.update_btn.set_sensitive(False)
             self.uninstall_btn.set_sensitive(False)
             return
 
         app_id = model[tree_iter][0]
         self.selected_app_id = app_id
-        app_info = next((a for a in self.apps_data if a.get("id") == app_id), {})
+        installed_map = self._get_installed_map()
+        installed = app_id in installed_map
+        has_update = app_id in self.updates_available
 
-        name = app_info.get("name", app_id)
-        category = app_info.get("category", "Genel")
-        version = app_info.get("version", "1.0.0")
-        installed = app_id in self._get_installed_apps()
+        if has_update:
+            durum_metni = "Güncelleme Mevcut"
+        elif installed:
+            durum_metni = "Kurulu"
+        else:
+            durum_metni = "Kurulu Değil"
 
-        self.detail_title.set_markup(f"<b>{GLib.markup_escape_text(name)}</b>")
-        self.detail_meta.set_text(
-            f"Kategori: {category}  |  Sürüm: {version}  |  Durum: {'Kurulu' if installed else 'Kurulu Değil'}"
-        )
+        self.detail_title.set_markup(f"<b>{GLib.markup_escape_text(app_id)}</b>")
+        self.detail_meta.set_text(f"Durum: {durum_metni}")
 
         if not self.is_busy:
             self.install_btn.set_sensitive(not installed)
+            self.update_btn.set_sensitive(has_update)
             self.uninstall_btn.set_sensitive(installed)
 
-        self.desc_view.get_buffer().set_text("Açıklama GitHub deposundan yükleniyor...")
-        threading.Thread(target=self._fetch_description_worker, args=(app_id, app_info), daemon=True).start()
+        if app_id in self.descriptions_cache:
+            self.desc_view.get_buffer().set_text(self.descriptions_cache[app_id])
+        else:
+            self.desc_view.get_buffer().set_text("Açıklama GitHub deposundan yükleniyor...")
+            threading.Thread(target=self._fetch_description_worker, args=(app_id,), daemon=True).start()
 
-    def _fetch_description_worker(self, app_id, app_info):
-        desc_url = f"{REPO_RAW_BASE}/apps/{app_id}/description"
+    def _fetch_description_worker(self, app_id):
+        encoded_id = urllib.parse.quote(app_id)
+        desc_url = f"{REPO_RAW_BASE}/apps/{encoded_id}/description"
         try:
             req = urllib.request.Request(desc_url, headers={"Cache-Control": "no-cache"})
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 text = resp.read().decode("utf-8").strip()
         except Exception:
-            text = app_info.get("summary", "Açıklama bilgisi bulunamadı.")
+            text = "Bu uygulama için açıklama dosyası bulunamadı."
 
+        self.descriptions_cache[app_id] = text
         GLib.idle_add(self._apply_description, app_id, text)
 
     def _apply_description(self, app_id, text):
@@ -373,28 +453,40 @@ class RaspiAppsWindow(Gtk.Window):
             except Exception as exc:
                 self._append_log(f"Tarayıcı açma hatası: {exc}")
 
-    def _run_app_script(self, action):
+    def _run_app_script(self, script_name, is_update=False):
         if self.is_busy or not self.selected_app_id:
             return
 
         app_id = self.selected_app_id
         self.is_busy = True
         self.install_btn.set_sensitive(False)
+        self.update_btn.set_sensitive(False)
         self.uninstall_btn.set_sensitive(False)
 
-        action_label = "Kurulum" if action == "install" else "Kaldırma"
+        if is_update:
+            action_label = "Güncelleme"
+        elif script_name == "install.sh":
+            action_label = "Kurulum"
+        else:
+            action_label = "Kaldırma"
+
         self._append_log(f"--- {app_id} için {action_label} işlemi başlatılıyor ---")
         self.status_bar.push(self.status_context, f"{app_id}: {action_label} devam ediyor...")
 
-        threading.Thread(target=self._script_worker, args=(app_id, action), daemon=True).start()
+        threading.Thread(target=self._script_worker, args=(app_id, script_name), daemon=True).start()
 
-    def _script_worker(self, app_id, action):
-        script_url = f"{REPO_RAW_BASE}/apps/{app_id}/{action}"
-        tmp_script = f"/tmp/raspiapps_{app_id}_{action}.sh"
+    def _script_worker(self, app_id, script_name):
+        encoded_id = urllib.parse.quote(app_id)
+        script_url = f"{REPO_RAW_BASE}/apps/{encoded_id}/{script_name}"
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in app_id)
+        tmp_script = f"/tmp/raspiapps_{safe_name}_{script_name}"
+
         try:
             req = urllib.request.Request(script_url, headers={"Cache-Control": "no-cache"})
             with urllib.request.urlopen(req, timeout=10) as resp:
                 script_content = resp.read().decode("utf-8")
+
+            script_hash = self._compute_hash(script_content)
 
             with open(tmp_script, "w", encoding="utf-8") as f:
                 f.write(script_content)
@@ -416,15 +508,15 @@ class RaspiAppsWindow(Gtk.Window):
                 os.remove(tmp_script)
 
             success = return_code == 0
-            GLib.idle_add(self._on_script_finished, app_id, action, success, return_code)
+            GLib.idle_add(self._on_script_finished, app_id, script_name, success, return_code, script_hash)
         except Exception as exc:
-            GLib.idle_add(self._append_log, f"İşlem hatası: {exc}")
-            GLib.idle_add(self._on_script_finished, app_id, action, False, -1)
+            GLib.idle_add(self._append_log, f"İşlem hatası ({script_name}): {exc}")
+            GLib.idle_add(self._on_script_finished, app_id, script_name, False, -1, "")
 
-    def _on_script_finished(self, app_id, action, success, return_code):
+    def _on_script_finished(self, app_id, script_name, success, return_code, script_hash):
         self.is_busy = False
         if success:
-            self._set_app_installed(app_id, action == "install")
+            self._set_app_installed(app_id, script_name == "install.sh", script_hash)
             self._append_log(f"İşlem başarıyla tamamlandı ({app_id}).")
             self.status_bar.push(self.status_context, f"{app_id} işlemi başarıyla tamamlandı.")
         else:
