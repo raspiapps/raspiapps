@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 import json
 import os
+import shutil
 import subprocess
 import threading
 import urllib.request
-import webbrowser
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Atk", "1.0")
 from gi.repository import Atk, Gdk, GLib, Gtk
 
 REPO_RAW_BASE = "https://raw.githubusercontent.com/raspiapps/raspiapps/main"
 CATALOG_URL = f"{REPO_RAW_BASE}/apps.json"
 STATE_DIR = os.path.expanduser("~/.local/share/raspiapps")
 INSTALLED_FILE = os.path.join(STATE_DIR, "installed.json")
+LOCAL_WEBSITE_PATHS = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "website"),
+    "/usr/share/raspiapps/website"
+]
 
 
 class RaspiAppsWindow(Gtk.Window):
@@ -31,7 +37,6 @@ class RaspiAppsWindow(Gtk.Window):
         self._setup_shortcuts()
         self._build_ui()
         self._fetch_catalog_async()
-        GLib.timeout_add_seconds(5, self._on_auto_refresh)
 
     def _setup_shortcuts(self):
         accel = Gtk.AccelGroup()
@@ -165,8 +170,8 @@ class RaspiAppsWindow(Gtk.Window):
         action_hbox.pack_start(self.uninstall_btn, True, True, 0)
 
         self.website_btn = Gtk.Button(label="Web Sitesini Aç")
-        self.website_btn.set_sensitive(False)
-        self._set_accessible(self.website_btn, "Uygulama web sitesini tarayıcıda aç")
+        self.website_btn.set_sensitive(True)
+        self._set_accessible(self.website_btn, "Web sitesini tarayıcıda aç")
         self.website_btn.connect("clicked", self._on_open_website)
         action_hbox.pack_start(self.website_btn, False, False, 0)
 
@@ -220,16 +225,11 @@ class RaspiAppsWindow(Gtk.Window):
         mark = buf.create_mark(None, buf.get_end_iter(), False)
         self.log_view.scroll_to_mark(mark, 0.0, True, 0.0, 1.0)
 
-    def _on_auto_refresh(self):
-        self._fetch_catalog_async(silent=True)
-        return True
+    def _fetch_catalog_async(self):
+        self.status_bar.push(self.status_context, "Katalog güncelleniyor...")
+        threading.Thread(target=self._fetch_catalog_worker, daemon=True).start()
 
-    def _fetch_catalog_async(self, silent=False):
-        if not silent:
-            self.status_bar.push(self.status_context, "Katalog güncelleniyor...")
-        threading.Thread(target=self._fetch_catalog_worker, args=(silent,), daemon=True).start()
-
-    def _fetch_catalog_worker(self, silent):
+    def _fetch_catalog_worker(self):
         try:
             req = urllib.request.Request(
                 CATALOG_URL,
@@ -241,18 +241,20 @@ class RaspiAppsWindow(Gtk.Window):
                 data = json.loads(raw_text)
                 apps = data.get("apps", [])
                 self.last_catalog_raw = raw_text
-                GLib.idle_add(self._update_catalog_ui, apps, True)
+                GLib.idle_add(self._update_catalog_ui, apps)
             else:
-                GLib.idle_add(self._update_status_only, "Katalog güncel (5 saniyede bir otomatik kontrol ediliyor).")
+                GLib.idle_add(
+                    self._update_status_only,
+                    f"Katalog güncel. Toplam {len(self.apps_data)} uygulama mevcut."
+                )
         except Exception as exc:
-            if not silent:
-                GLib.idle_add(self._append_log, f"Katalog erişim hatası: {exc}")
+            GLib.idle_add(self._append_log, f"Katalog erişim hatası: {exc}")
             GLib.idle_add(self._update_status_only, "Bağlantı bekleniyor. GitHub deposu kontrol edilemedi.")
 
     def _update_status_only(self, message):
         self.status_bar.push(self.status_context, message)
 
-    def _update_catalog_ui(self, apps, changed):
+    def _update_catalog_ui(self, apps):
         self.apps_data = apps
         self._populate_list()
         self.status_bar.push(
@@ -300,7 +302,6 @@ class RaspiAppsWindow(Gtk.Window):
             self.desc_view.get_buffer().set_text("")
             self.install_btn.set_sensitive(False)
             self.uninstall_btn.set_sensitive(False)
-            self.website_btn.set_sensitive(False)
             return
 
         app_id = model[tree_iter][0]
@@ -320,7 +321,6 @@ class RaspiAppsWindow(Gtk.Window):
         if not self.is_busy:
             self.install_btn.set_sensitive(not installed)
             self.uninstall_btn.set_sensitive(installed)
-            self.website_btn.set_sensitive(True)
 
         self.desc_view.get_buffer().set_text("Açıklama GitHub deposundan yükleniyor...")
         threading.Thread(target=self._fetch_description_worker, args=(app_id, app_info), daemon=True).start()
@@ -340,24 +340,38 @@ class RaspiAppsWindow(Gtk.Window):
         if self.selected_app_id == app_id:
             self.desc_view.get_buffer().set_text(text)
 
-    def _on_open_website(self, button):
-        if not self.selected_app_id:
-            return
-        app_id = self.selected_app_id
-        threading.Thread(target=self._open_website_worker, args=(app_id,), daemon=True).start()
+    def _read_local_website_file(self):
+        for path in LOCAL_WEBSITE_PATHS:
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        lines = f.read().strip().splitlines()
+                        if lines and lines[0].strip().startswith("http"):
+                            return lines[0].strip()
+                except Exception:
+                    pass
+        return "https://raspiapps.volkan-ozdemir.com.tr"
 
-    def _open_website_worker(self, app_id):
-        web_url = f"{REPO_RAW_BASE}/apps/{app_id}/website"
-        target = "https://raspiapps.volkan-ozdemir.com.tr"
-        try:
-            req = urllib.request.Request(web_url, headers={"Cache-Control": "no-cache"})
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                line = resp.read().decode("utf-8").strip().splitlines()[0].strip()
-                if line.startswith("http"):
-                    target = line
-        except Exception:
-            pass
-        GLib.idle_add(webbrowser.open, target)
+    def _on_open_website(self, button):
+        target = self._read_local_website_file()
+        browser_cmd = None
+        for candidate in ("firefox", "firefox-esr", "chromium", "chromium-browser", "google-chrome", "xdg-open"):
+            found = shutil.which(candidate)
+            if found:
+                browser_cmd = found
+                break
+
+        if browser_cmd:
+            try:
+                subprocess.Popen(
+                    [browser_cmd, target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True
+                )
+                self.status_bar.push(self.status_context, f"Web sitesi açıldı: {target}")
+            except Exception as exc:
+                self._append_log(f"Tarayıcı açma hatası: {exc}")
 
     def _run_app_script(self, action):
         if self.is_busy or not self.selected_app_id:
